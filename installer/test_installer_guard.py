@@ -174,6 +174,12 @@ with tarfile.open(fileobj=io.BytesIO(data)) as tar:
     request = tar.extractfile(members[-1]).read()
 check(len(members) == 3 and members[-1].name.endswith('/NbtAndroidAutoUpdate/request') and request == b'uninstall\n',
       'USB uninstall: one request file')
+gauge = [entry['data'] for entry in manifest['files'] if entry['source'] == 'rt/m-gauge']
+if gauge:   # make_payload.py --gauge: the M gauge is on after a USB install too
+    with tarfile.open(fileobj=io.BytesIO(m.build_swip_update(manifest))) as tar:
+        staged = [tar.extractfile(member).read() for member in tar.getmembers()
+                  if member.name.endswith('/NbtAndroidAutoUpdate/rt/m-gauge')]
+    check(staged == gauge, 'USB: the M gauge\'s file is staged: %r' % staged)
 usb_dir = tempfile.mkdtemp()
 for action, slot, srm in (('install', None, False), ('install', 'b', True), ('uninstall', None, False)):
     written = m.write_usb_update(usb_dir, manifest, slot=slot, srm=srm, action=action, log=lambda text: None)

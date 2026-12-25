@@ -9,6 +9,8 @@
  * (32) with nav.state's angle 180 + the iPhone's, and keeps its other roads. Right-hand traffic without the driving side
  * stays as it was. A slot used again by a later manoeuvre forgets the old one's angle and side. The indices of manoeuvres
  * and lane pictures count up over the whole route, past the slots there are (issue 249, BugTan: no arrows from 64 on).
+ * A manoeuvre named before it came shows no arrow, then at once its own; a route's end forgets its manoeuvres; a message
+ * without a type takes nothing away; a whole route sent ahead fits (issue 249, BugTan's five cases).
  */
 #define NAV_STATE "/tmp/nbt-tests/iap2_nav.state"
 #include "cp_iap2.c"
@@ -52,6 +54,7 @@ static int g_failed, g_checks;
 static unsigned char g_msg[256];
 static unsigned g_len;
 static int g_fresh = 1;   /* 0: the next manoeuvre goes into the slot as the last one left it */
+static const char *g_road = "";   /* the next manoeuvres' street */
 
 static void add(unsigned id, const unsigned char* d, unsigned n) { g_len = prm(g_msg, g_len, id, d, n); }
 static void add16(unsigned id, int v) { unsigned char b[2]; put16(b, (unsigned)v & 0xffff); add(id, b, 2); }
@@ -72,7 +75,18 @@ static void turn(int index, int type, int angle, int side)
     }
     add16(10, -90);   /* the junction's other roads */
     add16(10, 90);
+    if (*g_road)
+        add(4, (const unsigned char*)g_road, (unsigned)strlen(g_road) + 1);
     manoeuvre(g_msg, g_len);
+}
+
+/* a 5201 with the state alone */
+static void state(int s)
+{
+    const unsigned char b[1] = {(unsigned char)s};
+    g_len = 0;
+    add(1, b, 1);
+    route_guidance(g_msg, g_len);
 }
 
 /* a 5201 guiding to cur, then next, with this lane picture */
@@ -198,15 +212,83 @@ int main(void)
         expect(what, "type", "7");
     }
     /* named before it came: still guiding, but not with the turn 64 before it, nor its lanes */
+    state(0);
     turn(100, 1, -90, NONE);
     lane(100, -90);
     guide(164, 165, 116);
     expect("a manoeuvre not here yet", "status", "1");
-    expect("a manoeuvre not here yet", "type", "0");
+    expect("a manoeuvre not here yet", "type", "-1");
     expect("the one after it not here yet", "type2", "-1");
     expect("its lanes not here yet", "lanes", "");
     lane(116, 90);
     expect("its lanes come", "lanes", "5h");
+    turn(164, 2, 90, NONE);
+    expect("it comes", "type", "8");
+    turn(165, 1, -90, NONE);
+    expect("the one after it comes", "type2", "7");
+    /* the route ends; the next one names a manoeuvre before it came: not the old route's */
+    g_road = "OldRoad";
+    turn(6, 1, -90, NONE);
+    lane(6, -90);
+    guide(6, 7, 6);
+    expect("the old route", "road", "OldRoad");
+    state(0);
+    expect("the old route is over", "status", "0");
+    guide(6, 7, 6);
+    expect("a new route", "status", "1");
+    expect("a new route, its turn not here yet", "type", "-1");
+    expect("a new route, its turn not here yet", "road", "");
+    expect("a new route, its lanes not here yet", "lanes", "");
+    g_road = "NewRoad";
+    turn(6, 2, 90, NONE);
+    expect("the new route's turn", "type", "8");
+    expect("the new route's turn", "road", "NewRoad");
+    state(0);
+    state(3);
+    g_road = "Early";
+    turn(6, 1, -90, NONE);
+    guide(6, 7, 6);
+    expect("a turn that came before its route started", "road", "Early");
+    /* a message without the type: nothing it does not name goes away */
+    g_road = "Circle";
+    turn(20, 29, 90, NONE);
+    guide(20, 21, 0);
+    g_len = 0;
+    add16(1, 20);
+    manoeuvre(g_msg, g_len);
+    guide(20, 21, 0);
+    expect("a message without a type", "type", "34");
+    expect("a message without a type", "road", "Circle");
+    expect("a message without a type", "angle", "90");
+    expect("a message without a type", "has_angle", "1");
+    expect("a message without a type", "exits", "270,90");
+    g_len = 0;
+    add16(1, 21);
+    manoeuvre(g_msg, g_len);
+    expect("a new one without a type", "type2", "-1");
+    g_road = "";
+    turn(20, 1, -90, NONE);
+    guide(20, 21, 0);
+    expect("the same one again, now without a street", "road", "");
+    /* the whole route at once, before the guidance to its start */
+    state(0);
+    for (i = 0; i < 130; ++i) {
+        snprintf(what, sizeof(what), "R%u", i);
+        g_road = what;
+        turn((int)i, i % 2 ? 2 : 1, 90, NONE);
+        lane((int)i, i % 2 ? 90 : -90);
+    }
+    guide(0, 64, 0);
+    expect("130 ahead, manoeuvre 0", "type", "7");
+    expect("130 ahead, manoeuvre 0", "road", "R0");
+    expect("130 ahead, manoeuvre 0", "lanes", "4h");
+    expect("130 ahead, then 64", "type2", "7");
+    expect("130 ahead, then 64", "road2", "R64");
+    guide(1, 129, 1);
+    expect("130 ahead, manoeuvre 1", "type", "8");
+    expect("130 ahead, manoeuvre 1", "road", "R1");
+    expect("130 ahead, manoeuvre 1", "lanes", "5h");
+    expect("130 ahead, then 129", "road2", "R129");
     printf("%d checks, %s\n", g_checks, g_failed ? "FAILED" : "all passed");
     return g_failed;
 }

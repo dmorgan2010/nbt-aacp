@@ -120,10 +120,19 @@ def main():
     parser.add_argument('--decoder', type=Path,
                         help='nbt_decoder to include (decoder mode). Default: the one --built has '
                              '(src/android_auto/decoder/nbt_decoder.c)')
+    parser.add_argument('--without-remote', action='store_true', help='omit optional remote web service')
+    parser.add_argument('--gauge', nargs=2, type=int, metavar=('FULL', 'RED'),
+                        help='turn the M gauge on (docs/CLUSTER-GUIDANCE.md): full scale and red line in rpm')
     args = parser.parse_args()
+    if args.without_remote and not args.built:
+        parser.error('--without-remote requires --built')
+    if args.gauge and not (3000 <= args.gauge[0] <= 12000 and 1500 <= args.gauge[1] <= args.gauge[0]):   # m_gauge.hpp
+        parser.error('--gauge: a full scale of 3000 to 12000 rpm and a red line of 1500 rpm up to it')
     version = args.version or build_version()
     if args.built:
         files = built_files(args.built.resolve(), args.pem_dir.resolve())
+        if args.without_remote:
+            files = [f for f in files if f[1] not in ('slot/nbt_remote', 'slot/web-server.sh')]
         pems = {}
         for source, name, _, _ in files:   # read the PEMs before OUT is replaced (they may live in it)
             if name.endswith('.pem'):
@@ -219,12 +228,18 @@ def main():
         print('including SRM support:', srm_src)
     else:
         print('leaving out SRM support: libnbt_aa_guard.so / libnbt_aa_hook.so not in', srm_src)
+    gauge = None
+    if args.gauge:   # shared by both slots like the settings; each install writes it again
+        gauge = ('%d %d\n' % tuple(args.gauge)).encode('ascii')
+        files = list(files) + [(None, 'rt/m-gauge', RT + '/m-gauge', '644')]
     if OUT.exists():
         shutil.rmtree(OUT)
     entries = []
     for source, name, target, mode in files:
         if name == 'srm/srm.cfg':
             data = srm_cfg
+        elif name == 'rt/m-gauge':
+            data = gauge
         else:
             data = pems[name] if name in pems else source.read_bytes()
         if name.endswith('.sh'):

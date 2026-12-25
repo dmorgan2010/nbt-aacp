@@ -6,6 +6,14 @@ Settings > About shows it for each slot.
 
 ## Unreleased (fork valinet/nbt-android-auto)
 
+- 6WA with a head-up display: Sport HUD's M gauge (engine speed, shift lights, red line, gear), drawn by `nbt_cluster`
+  itself, so it and the guidance no longer disturb each other. In every gear, also while driving. On the colour HUD it
+  stays during the phone's guidance, with the arrow small above it. Off unless the package has the file `m-gauge`
+  ([docs/CLUSTER-GUIDANCE.md](docs/CLUSTER-GUIDANCE.md#the-m-gauge)): car (F10 535i,
+  2026-12-25) with faults; one drawing part for all of it, no blanks and no full size arrow since: host.
+- Wireless CarPlay on an NBT with software of 2012 (NBT_C12341I): its Bluetooth refuses the empty field the iPhone's
+  service was registered with (`ERROR_INVALID_PARAM`); the car's own iAP UUID goes in there then (found by alexwafer,
+  discussion 238). Newer software as before: car (alexwafer's, 2026-12-24).
 - Wireless CarPlay ended by itself while driving (car log, 2026-12-24): the iPhone ends a session when its keep-alive has
   no answer for 10 s, and a lost packet of ours went out again only after 1.5, 4.5 and 10.5 s. Now after 0.3, 0.9, 2.1,
   4.5 and 9.3 s; a lost knob turn or swipe is no longer stuck for 1.5 s either. Wireless Android Auto uses the same: host.
@@ -15,7 +23,13 @@ Settings > About shows it for each slot.
   short is in knob.log: host.
 - CarPlay's route guidance (Apple Maps, Google Maps, AMap; not Waze): on a long route the cluster's and HUD's arrows ended
   at the 65th turn till the next route, the lanes at the 17th junction with lanes. We had 64 and 16 places and the iPhone
-  numbers them over the whole route; now the places are used again (found by BugTan and logisk, issue 249): host.
+  numbers them over the whole route; now there are 512 of each, used again after that, and a route's end empties them.
+  A turn the iPhone names before it has sent it shows no arrow until it comes, then at once (it was a straight arrow, or
+  the last route's turn); a turn's message without its type no longer takes its street and angle away (found by BugTan
+  and logisk, issue 249): host.
+- Settings > Connections: the names of phones and USB devices in Chinese, Cyrillic, ... were "??" in iDrive's lists (the
+  web page had them right); now as iDrive's own Bluetooth page shows them, an emoji as a space (BugTan, issue 249): host,
+  emulator.
 - Logs: the installer's "Save logs" takes every session's log, not the last two. New in them: how often our last answer
   was sent again when the iPhone ends a session; how strong the iPhone is heard, the rate we send at and failed
   transfers (wifi.log, RTL8812BU sticks): host.

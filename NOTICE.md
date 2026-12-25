@@ -26,6 +26,13 @@ Required Notice: Copyright (c) 2026 nanaisu - NBT-AAD (https://github.com/Sq00ky
 
 The license text is also kept next to the code in [src/android_auto/LICENSE.NBT-AAD.md](src/android_auto/LICENSE.NBT-AAD.md).
 
+## Sport HUD
+
+The M gauge's picture, its display areas and its limits in `src/android_auto/knob/m_gauge.hpp` and `m_dial.hpp` are based on M View from
+Sport HUD by ryseek (<https://github.com/ryseek>), in the original NBT version at
+<https://github.com/dmorgan2010/sport-hud> (branch `f10/nbt-6wa`, commit `8c60a23`), licensed under the PolyForm
+Noncommercial License 1.0.0.
+
 ## Mbed TLS
 
 The QNX binaries are statically linked against Mbed TLS 3.6.7 (<https://github.com/Mbed-TLS/mbedtls>),

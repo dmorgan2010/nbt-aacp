@@ -28,6 +28,8 @@
 // usage: nbt_cluster [--seconds N]      Needs LD_LIBRARY_PATH=/opt/sys/lib:/lib:/usr/lib (DSI library).
 #include "most/client.hpp"
 #include "cluster_text.hpp"
+#include "m_dial.hpp"
+#include "m_gauge.hpp"
 #include "cluster_arrows.hpp"
 #include "cluster_detect.hpp"
 #include "gv_shapes.hpp"
@@ -260,7 +262,8 @@ void onInfo(uint32_t id, const uint8_t* p, uint32_t len, void*) {   // not the c
 
 // ---- own commands vs. the iDrive navigation's ----------------------------------------------------------------------
 struct Pending { uint16_t fkt; uint8_t inst0, inst1; long long t; bool used; };
-const unsigned kPend = 256;                          // 128 before the HUD mirror (every command can be sent twice now)
+const unsigned kPend = 1024;                         // 128 before the HUD mirror (every command can be sent twice now), 256 before
+                                                     // the M gauge: at some 60 commands a second a late answer found its own gone
 Pending g_pend[kPend];
 unsigned g_pendNext = 0;
 pthread_mutex_t g_mx = PTHREAD_MUTEX_INITIALIZER;
@@ -1780,6 +1783,275 @@ int boxes(bool sixWb) {
     return found ? 0 : 1;
 }
 
+// the distance as BMW's guidance writes it (ctext::bmwDistance) in the phone's measurement system: its units
+// 1-3 are metric, 6 feet (US), 7 yards (GB); miles alone tell neither, so the phone's own text until feet or
+// yards came. None (Android Auto's -1 before its first distance): hidden, as BMW hides it
+ctext::Distance distanceOf(const Nav& n) {
+    static int system = -1;
+    system = n.unit >= 1 && n.unit <= 3 ? 0 : n.unit == 6 ? 1 : n.unit == 7 ? 2 : (n.unit == 4 || n.unit == 5) && system > 0 ? system : -1;
+    ctext::Distance d;
+    if (n.dist >= 0 && system >= 0) d = ctext::bmwDistance(n.dist, system);
+    else if (n.dist >= 0) {   // the cluster's big distance font has no comma (car 2026-11-10: "5,4" showed as "5 4")
+        d.number = n.distText; d.unit = unitText(n.unit);
+        for (size_t i = 0; i < d.number.size(); ++i) if (d.number[i] == ',') d.number[i] = '.';
+    }
+    return d;
+}
+
+// ---- the M gauge in a 6WA's HUD -------------------------------------------------------------------------------------------
+// Only with the package file m-gauge, read at the start here and by the plugin, which then writes the engine speed and
+// BMW's guidance status. BMW's navigation comes first: while it draws, nothing is sent. The car's values (mgauge::Car) are
+// kept through a missing or half written file: one bad read changes nothing on the display.
+struct CarFiles : mgauge::Car {
+    static std::string line(const char* path) {
+        char b[160]; size_t n = 0;
+        if (FILE* f = fopen(path, "r")) { n = fread(b, 1, sizeof(b) - 1, f); fclose(f); }
+        return std::string(b, n);
+    }
+    void look(long long t) {
+        speed(line("/fs/ram3/nbt-aa-rpm").c_str());
+        const int was = gear;
+        gearRead(line("/fs/ram3/nbt-aa-gear").c_str(), t);
+        if (gear != was && !mgauge::gearOf(gear)) printf("%9.3f [gauge] driving.gear %d is no gear we know\n", t / 1000.0, gear);
+        guidance(line("/fs/ram3/nbt-aa-bmwguidance").c_str());
+    }
+};
+
+// The plain layout (m_gauge.hpp): the gauge while nothing guides. The colour HUD's is Screen, below.
+struct Gauge {
+    bool on, shown, colourHud;
+    mgauge::Scale scale;
+    CarFiles car;                                    // read once a turn of the main loop
+    mgauge::Picture last;
+    unsigned front;                                  // the buffer shown
+    long long next;
+    Gauge() : on(false), shown(false), colourHud(false), front(mgauge::kDrawB), next(0) {}
+    void start(bool is6wa, bool colour) {
+        const char* const kFile = "/var/opt/hmi/data/rw/NbtAndroidAutoRT/m-gauge";
+        if (access(kFile, F_OK) != 0) return;
+        on = is6wa;
+        colourHud = colour;
+        scale = mgauge::scaleOf(CarFiles::line(kFile).c_str());
+        if (on) printf("[gauge] on: full scale %d, red line %d rpm, %s HUD\n", scale.maximum, scale.red, colourHud ? "colour" : "plain");
+        else printf("[gauge] off: made for a 6WA only\n");
+    }
+    // free: neither the phone nor BMW's navigation has the display
+    void step(long long t, bool free, bool bmw) {
+        if (!on) return;
+        if (!bmw && !free) { hide(t); return; }
+        if (bmw || car.bmwGuides > 0) {              // BMW's navigation draws or is about to: not even a clear
+            if (shown) printf("%9.3f [gauge] left to the iDrive navigation\n", t / 1000.0);
+            shown = false;
+        } else if (!car.ready() || !car.turning(t)) hide(t);
+        else if (t >= next) {                        // five pictures a second
+            next = t + 200;
+            draw(mgauge::compose(car.rpmAt(t), mgauge::gearOf(car.gear), scale), t);
+        }
+    }
+    void draw(const mgauge::Picture& p, long long t) {
+        if (!shown || p.shapes != last.shapes) {
+            const unsigned back = front == mgauge::kDrawA ? mgauge::kDrawB : mgauge::kDrawA;
+            clearInst(back); colour(back, mgauge::kFill);
+            g_inst = back; g_item = 0;
+            for (size_t i = 0; i < p.shapes.size(); ++i) polyline(p.shapes[i], 3);
+            g_inst = kDraw;
+            swapInst(front, back);
+            // the guidance switches both off at its show (g_wide6wa); a swap alone was not enough on its own pair
+            if (!shown) visible(back, true);
+            front = back;
+        }
+        if (!shown || p.top != last.top) text(mgauge::kTop, p.top);
+        if (!shown || p.number != last.number) text(mgauge::kNumber, p.number);
+        if (!shown || p.unit != last.unit) text(mgauge::kUnit, p.unit);
+        if (!shown) {
+            printf("%9.3f [gauge] show\n", t / 1000.0);
+            visible(mgauge::kTop, true); visible(mgauge::kNumber, true); visible(mgauge::kUnit, true);
+            visible(mgauge::kArea, true);
+        }
+        last = p;
+        shown = true;
+    }
+    void hide(long long t) {
+        if (!shown) return;
+        printf("%9.3f [gauge] hide\n", t / 1000.0);
+        visible(mgauge::kArea, false);
+        visible(mgauge::kTop, false); visible(mgauge::kNumber, false); visible(mgauge::kUnit, false);
+        visible(front, false); clearInst(front);
+        shown = false;
+    }
+};
+
+// The colour HUD with the M gauge (m_dial.hpp): everything of ours there, drawn by this alone. The guidance's code in the
+// main loop is not reached then, so nothing else draws a full size arrow or clears the gauge (car 2026-12-25: both did).
+//   - one picture: the scale, the lights, the gear and, while the phone guides, its arrow small above them. The arrow
+//     comes and goes, the gauge never moves or goes for it
+//   - a whole picture is some 60 messages of 15 ms, so it is made in the hidden buffer and swapped in when it is
+//     complete; the shown one stays till then and follows the engine speed, only what changed drawn over it
+//   - the street, distance and bar change with the arrow they belong to, after the swap
+//   - every kFreshMs all of it is made anew: that puts right what the car's own warnings wiped or left (an empty
+//     distance they show as "0"), and keeps the number of shapes in a buffer small
+// No room for the lane row, the speed sign and the alert.
+struct Screen {
+    enum { kFreshMs = 10000, kFreshShapes = 5, kArrowShapes = 15, kRouteKeptMs = 1500, kRestMs = 30000 };
+    // which arrow: a new one is drawn when this changes
+    struct Arrow {
+        bool on; int type, exitNo; long long angle; std::string exits;
+        Arrow() : on(false), type(0), exitNo(0), angle(-999) {}
+        bool operator==(const Arrow& o) const { return on == o.on && type == o.type && exitNo == o.exitNo && angle == o.angle && exits == o.exits; }
+    };
+    struct Texts {
+        bool on; std::string street, dist, unit; int bar;
+        Texts() : on(false), bar(-1) {}
+    };
+    bool on, shown;
+    CarFiles& car;
+    const mgauge::Scale& scale;
+    unsigned front;                                  // the buffer shown; which one that is only this knows
+    unsigned items[2];                               // the next shape's number in each buffer
+    mdial::View seen;                                // what the shown buffer has
+    Arrow arrow;                                     // the shown buffer's
+    Texts texts;                                     // as sent
+    bool building; mdial::View target; Arrow coming; mdial::Shapes queue; size_t queued;   // the hidden buffer's
+    long long freshAt, movedAt, routeAt;
+    Nav route;                                       // the phone's last, kept kRouteKeptMs: its file has gaps
+
+    Screen(CarFiles& c, const mgauge::Scale& s) : on(false), shown(false), car(c), scale(s), front(kF15Hud.drawB), building(false),
+        queued(0), freshAt(0), movedAt(0), routeAt(0) { items[0] = items[1] = 0; }
+    void forget() { shown = building = false; }      // the display may hold anything: all of it anew
+    static unsigned other(unsigned buffer) { return buffer == kF15Hud.drawA ? kF15Hud.drawB : kF15Hud.drawA; }
+
+    // want: the phone guides (n); bmw: the iDrive navigation draws
+    void turn(long long t, bool want, const Nav& n, bool bmw) {
+        if (want) { route = n; routeAt = t; }
+        if (bmw || (car.bmwGuides > 0 && !want)) {   // not even a clear
+            if (shown) printf("%9.3f [screen] left to the iDrive navigation\n", t / 1000.0);
+            forget(); routeAt = 0; g_guidanceSent = false;
+            return;
+        }
+        const bool guides = routeAt && t - routeAt < kRouteKeptMs;
+        if (!guides && !car.ready()) { hide(t); return; }
+        const Arrow a = guides ? arrowOf(route) : Arrow();
+        const mdial::View v = mdial::viewOf(car.rpmAt(t), car.gear, scale);
+        if (!shown) { show(t, v, a, guides); return; }
+        if (!(v == seen)) { movedAt = t; draw(front, mdial::change(seen, v, scale)); seen = v; }
+        if (!(a == (building ? coming : arrow))) {
+            printf("%9.3f [screen] arrow: %s, type %d, exit %d (%lld m)\n", t / 1000.0, a.on ? "new" : "none", a.type, a.exitNo, guides ? route.dist : -1LL);
+            begin(a);
+        } else if (!building && t - freshAt >= kFreshMs && (guides || t - movedAt < kRestMs)) begin(a);   // a resting car gets nothing
+        if (building && !go(coming == arrow ? kFreshShapes : kArrowShapes)) {
+            if (coming == arrow) write(textsOf(guides), false);
+            return;                                  // a new arrow's street and distance wait for it
+        }
+        const bool fresh = !building && freshAt < 0;
+        write(textsOf(guides), fresh);
+        if (fresh) freshAt = t;
+    }
+    void show(long long t, const mdial::View& v, const Arrow& a, bool guides) {
+        printf("%9.3f [screen] show%s\n", t / 1000.0, guides ? ", the phone guides" : "");
+        gvForget(kF15Hud.drawA); gvForget(kF15Hud.drawB);   // someone else may have drawn there: every setter anew
+        // the guidance's other pairs are not used here; nothing may be left in them
+        for (unsigned i = 0; i < 2; ++i) { clearInst(kF15Hud.dec + i); clearInst(kF15Hud.lane + i); }
+        // hidden for certain: which one is shown after someone else is not known, and a picture could be seen being made
+        // (car 2026-12-25: an arrow, then the lights, then the scale)
+        visible(other(front), false);
+        seen = v;
+        begin(a); go((size_t)-1);
+        visible(front, true); visible(other(front), false);
+        hudSubs(true);                               // on where the gauge was first seen on a car
+        write(textsOf(guides), true);
+        visible(kF15Hud.area, true);
+        shown = true; freshAt = movedAt = t;
+    }
+    void hide(long long t) {
+        if (!shown) return;
+        printf("%9.3f [screen] hide\n", t / 1000.0);
+        visible(kF15Hud.area, false);
+        write(Texts(), true); hudSubs(false);
+        clearInst(kF15Hud.drawA); clearInst(kF15Hud.drawB);
+        forget();
+    }
+
+    // ---- the picture ----
+    void draw(unsigned buffer, const mdial::Shape& s) {
+        gvSet(buffer, 2, 0x219, 0); gvSet(buffer, 0, 0x21B, s.colour);
+        g_inst = buffer; g_item = items[buffer - kF15Hud.drawA];
+        polyline(s.p, 3);
+        items[buffer - kF15Hud.drawA] = g_item;
+        g_inst = kDraw;
+    }
+    void draw(unsigned buffer, const mdial::Shapes& v) { for (size_t i = 0; i < v.size(); ++i) draw(buffer, v[i]); }
+    // the whole picture into the hidden buffer: begun, a part of it a turn, swapped in when it is complete
+    void begin(const Arrow& a) {
+        const unsigned back = other(front);
+        clearInst(back);
+        items[back - kF15Hud.drawA] = 0;
+        target = seen; coming = a;
+        queue = shapesOf(a);
+        const mdial::Shapes w = mdial::whole(target, scale);
+        queue.insert(queue.end(), w.begin(), w.end());
+        queued = 0; building = true;
+    }
+    bool go(size_t most) {                           // true: swapped in
+        const unsigned back = other(front);
+        for (; queued < queue.size() && most; --most) draw(back, queue[queued++]);
+        if (queued < queue.size()) return false;
+        draw(back, mdial::change(target, seen, scale));   // what changed meanwhile
+        swapInst(front, back); clearInst(front);
+        front = back; arrow = coming; building = false; freshAt = -1;
+        return true;
+    }
+
+    // ---- the phone's guidance ----
+    static bool noArrow(int type) { return type == -1 || type == kColourTest; }
+    static Arrow arrowOf(const Nav& n) {
+        Arrow a; a.on = true; a.type = n.type; a.exitNo = isRoundabout(n.type) ? n.exitNo : 0; a.angle = n.hasAngle ? n.angle : -999; a.exits = n.exits;
+        return a;
+    }
+    // always BMW's near shape, so the distance changes nothing; the far one where there is none
+    static mdial::Shapes shapesOf(const Arrow& a) {
+        gv::Items v;
+        const bool hasAngle = a.angle != -999;
+        if (!a.on || noArrow(a.type)) return mdial::Shapes();
+        if (a.type >= 39 && a.type <= 42 && g_gv[0].ok) v = flagItems(48, 37, 124, 107, a.type == 42);
+        else {
+            int type; unsigned out;
+            gv::fromAa(a.type, hasAngle, hasAngle ? a.angle : 0, type, out);
+            const int near = type == 11 ? gv::kLg : gv::viewOf(type, 3, true);
+            if (near != gv::kFar && g_gvNear[0][near].ok) v = gvNearItems(g_gvNear[0][near], type, out, gv::sideStreets(a.type, a.exits));
+            if (v.empty()) {
+                v = gvCompass(g_gv[0]);
+                const gv::Items s = gvSymbolOf(g_gv[0], a.type, hasAngle, hasAngle ? a.angle : 0);
+                v.insert(v.end(), s.begin(), s.end());
+            }
+        }
+        return mdial::smallArrow(v, a.exitNo);
+    }
+    Texts textsOf(bool guides) const {
+        Texts w;
+        if (!guides) return w;
+        const ctext::Distance d = distanceOf(route);
+        w.on = true;
+        w.street = streetOf(route.road);
+        w.dist = d.number.substr(0, 4);
+        w.unit = d.unit;
+        int type; unsigned out;
+        gv::fromAa(route.type, route.hasAngle, route.angle, type, out);
+        w.bar = gv::phase(route.dist, type == 3) >= 3 && type != 3 ? gvBar(route.dist) : 255;   // BMW's bar, full before MAIN
+        return w;
+    }
+    // all: also what is there already
+    void write(const Texts& w, bool all) {
+        const bool turned = all || w.on != texts.on;
+        if (turned || w.street != texts.street) hudText(kF15Hud.street, ctext::fitStreet(ctext::codePoints(w.street), 22));
+        if (turned || w.dist != texts.dist) { hudNumber(kF15Hud.dist, w.dist); if (turned || w.dist.empty() != texts.dist.empty()) visible(kF15Hud.dist, !w.dist.empty()); }
+        if (turned || w.unit != texts.unit) { hudNumber(kF15Hud.unit, w.unit); if (turned || w.unit.empty() != texts.unit.empty()) visible(kF15Hud.unit, !w.unit.empty()); }
+        if (w.on && (turned || w.bar != texts.bar)) bar(w.bar, kF15Hud.bar);
+        if (turned) { visible(kF15Hud.street, w.on); visible(kF15Hud.bar, w.on); }
+        if (turned && w.on != g_guidanceSent && (g_guidanceSent || access(kGuidanceFlag, F_OK) == 0)) guidanceActive(w.on);
+        texts = w;
+    }
+};
+
 int main(int argc, char** argv) {
     long seconds = 0;
     bool demo = false, frames = false, doBench = false, doBench2 = false, doMapDemo = false; unsigned mapInst = 0x21;
@@ -2013,6 +2285,10 @@ int main(int argc, char** argv) {
         printf("[bmp] done\n"); fflush(stdout); _exit(0);
     }
 
+    Gauge gauge;
+    gauge.start(g_6wa, colourHud);
+    Screen screen(gauge.car, gauge.scale);
+    screen.on = gauge.on && colourHud;
     const long long t0 = nowMs();
     bool shown = false, barShown = false;
     unsigned cur6waBuf = layout.drawB;   // 6WA: next draw goes into the other buffer, then 20E swaps to it
@@ -2106,10 +2382,20 @@ int main(int argc, char** argv) {
         // every area and empties it then (16E6 0x801709CC) and waits for its navigation to draw anew: everything drawn
         // again 3 s after the last change (the KOMBI sends its own data again within 1 s: car log 2026-12-18)
         if (g_linkChanged) { g_linkChanged = 0; linkAt = t; }
-        if (want && linkAt && t - linkAt >= 3000) {
+        if (want && linkAt && t - linkAt >= 3000 && !screen.on) {
             printf("%9.3f [cluster] the MOST network was away: everything drawn again\n", t / 1000.0);
             linkAt = 0; shown = false;
         }
+        if (gauge.on) gauge.car.look(t);
+        if (screen.on) {   // the colour HUD with the M gauge: this one draws all of it, the code below nothing
+            if (linkAt && t - linkAt >= 3000) { linkAt = 0; screen.forget(); }
+            screen.turn(t, want, n, bmw);
+            sceneFlush(nowMs());
+            usleep(100000);
+            continue;
+        }
+        if (!want && linkAt && t - linkAt >= 3000) { linkAt = 0; gauge.shown = false; }   // the gauge as well
+        gauge.step(t, !want && !shown, bmw);   // before the guidance's show: the gauge goes first
         if (g_hudProbe) {   // asked at the start, 3 s and 10 s later; an answer: the mirror on, everything drawn again
             static int asked = 0; static long long next = 0;
             if (g_hudFound) {
@@ -2244,17 +2530,7 @@ int main(int argc, char** argv) {
             const int kind = !flag && !unknown && !noWay && (g_gv[0].ok || g_gv[1].ok) ? gvKind(btype, bout, ph, t, arrivedAt) : gv::kFar;
             const unsigned d3 = gv::sideStreets(big, n.exits);
             if (kind != drawnKind) printf("%9.3f [cluster] BMW's view %d (phase %d, %lld m)\n", nowMs() / 1000.0, kind, ph, n.dist);
-            // the distance as BMW's guidance writes it (ctext::bmwDistance) in the phone's measurement system: its units
-            // 1-3 are metric, 6 feet (US), 7 yards (GB); miles alone tell neither, so the phone's own text until feet or
-            // yards came. None (Android Auto's -1 before its first distance): hidden, as BMW hides it
-            static int system = -1;
-            system = n.unit >= 1 && n.unit <= 3 ? 0 : n.unit == 6 ? 1 : n.unit == 7 ? 2 : (n.unit == 4 || n.unit == 5) && system > 0 ? system : -1;
-            ctext::Distance d;
-            if (n.dist >= 0 && system >= 0) d = ctext::bmwDistance(n.dist, system);
-            else if (n.dist >= 0) {   // the cluster's big distance font has no comma (car 2026-11-10: "5,4" showed as "5 4")
-                d.number = n.distText; d.unit = unitText(n.unit);
-                for (size_t i = 0; i < d.number.size(); ++i) if (d.number[i] == ',') d.number[i] = '.';
-            }
+            const ctext::Distance d = distanceOf(n);
             if (g_6wa) {
                 const std::string& laneText = n.lanes;
                 const int limit = where ? n.speedLimit : 0;   // the demo's 50 too, with the flag
@@ -2536,6 +2812,7 @@ int main(int argc, char** argv) {
         sceneFlush(nowMs());
         usleep(100000);   // 100 ms poll: ~75 ms less average lag between nav.state / speedlimit and cluster update
     }
+    if (!(nowMs() < g_bmwUntil)) { gauge.hide(nowMs()); screen.hide(nowMs()); }
     if (shown && !(nowMs() < g_bmwUntil)) {
         if (g_6wa) {
             hide6wa(layout);

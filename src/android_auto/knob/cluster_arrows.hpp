@@ -13,6 +13,7 @@
 namespace carrow {
 
 struct Pt { int x, y; };
+inline bool operator==(const Pt& a, const Pt& b) { return a.x == b.x && a.y == b.y; }
 struct V { double x, y; };
 struct Shape { int type; std::vector<V> p; };
 typedef std::vector<Shape> Shapes;
